@@ -1,11 +1,10 @@
-from django.contrib.auth.models import User
-from rest_framework import viewsets, permissions, status
+from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework.filters import SearchFilter
 
-from .filters import BookFilter, LoanFilter
 from .models import Author, Book, Loan
-from .permissions import IsAdminOrReadOnly, IsStaffOrOwner
 from .serializers import (
     AuthorSerializer,
     BookSerializer,
@@ -13,64 +12,99 @@ from .serializers import (
     ReturnLoanSerializer,
 )
 
+
+class IsAdminOrReadOnly(permissions.BasePermission):
+    """
+    Разрешаем чтение всем авторизованным, а изменения только staff/superuser.
+    """
+
+    def has_permission(self, request, view):
+        if request.method in permissions.SAFE_METHODS:
+            return request.user and request.user.is_authenticated
+        return request.user and request.user.is_staff
+
+
 class AuthorViewSet(viewsets.ModelViewSet):
-    queryset = Author.objects.all()
+    queryset = Author.objects.all().order_by("id")
     serializer_class = AuthorSerializer
-    permission_classes = [IsAdminOrReadOnly]
-    search_fields = ["full_name"]
-    ordering_fields = ["full_name", "id"]
+    permission_classes = (IsAdminOrReadOnly,)
+
 
 class BookViewSet(viewsets.ModelViewSet):
-    queryset = Book.objects.select_related("author").all()
+    queryset = Book.objects.select_related("author").all().order_by("id")
     serializer_class = BookSerializer
-    permission_classes = [IsAdminOrReadOnly]
-    filterset_class = BookFilter
-    search_fields = ["title", "isbn", "genre", "author__full_name"]
-    ordering_fields = ["title", "genre", "available_copies", "id"]
+    permission_classes = (IsAdminOrReadOnly,)
 
-class LoanViewSet(viewsets.ModelViewSet):
-    queryset = Loan.objects.select_related("book", "user").all()
-    serializer_class = LoanSerializer
-    filterset_class = LoanFilter
-    ordering_fields = ["issued_at", "returned_at", "id"]
-
-    def get_permissions(self):
-        if self.action in ["list", "retrieve"]:
-            return [permissions.IsAuthenticated()]
-        if self.action in ["create", "return_book"]:
-            return [permissions.IsAuthenticated()]
-        if self.action in ["update", "partial_update", "destroy"]:
-            return [permissions.IsAdminUser()]
-        return [permissions.IsAuthenticated()]
+    filter_backends = (DjangoFilterBackend, SearchFilter)
+    filterset_fields = ("genre", "author")
+    search_fields = ("title", "isbn", "author__full_name")
 
     def get_queryset(self):
         qs = super().get_queryset()
-        user = self.request.user
-        if user.is_authenticated and user.is_staff:
+        available = self.request.query_params.get("available")
+        if available is None:
             return qs
-        return qs.filter(user=user)
+
+        if available.lower() in ("1", "true", "yes", "y"):
+            return qs.filter(available_copies__gt=0)
+        if available.lower() in ("0", "false", "no", "n"):
+            return qs.filter(available_copies=0)
+
+        return qs
+
+
+class LoanViewSet(viewsets.ModelViewSet):
+    """
+    staff: полный доступ ко всем выдачам
+    user: создаёт выдачу себе, видит список только своих,
+          но для получения/возврата чужих получает 403 (а не 404)
+    """
+
+    queryset = Loan.objects.select_related("book", "user").all().order_by("-id")
+    serializer_class = LoanSerializer
+    permission_classes = (permissions.IsAuthenticated,)
+    filter_backends = (DjangoFilterBackend,)
+    filterset_fields = ("book", "user")
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+
+        # ВАЖНО:
+        # чтобы чужие объекты находились и отдавали 403, а не 404,
+        # возвращаем полный queryset (ограничение сделаем в permission-логике ниже)
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        # список обычному пользователю — только свои
+        qs = self.get_queryset()
+        if not request.user.is_staff:
+            qs = qs.filter(user=request.user)
+        self.queryset = qs
+        return super().list(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        obj = self.get_object()
+        if (not request.user.is_staff) and obj.user_id != request.user.id:
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        return super().retrieve(request, *args, **kwargs)
 
     def perform_create(self, serializer):
-        """
-        Обычный пользователь может выдавать только себе.
-        Staff может указать любого user.
-        """
-        user = self.request.user
-        if user.is_staff:
+        # staff может указать user явно, обычный пользователь — только себя
+        if self.request.user.is_staff:
             serializer.save()
         else:
-            serializer.save(user=user)
+            serializer.save(user=self.request.user)
 
     @action(detail=True, methods=["post"], url_path="return")
     def return_book(self, request, pk=None):
         loan = self.get_object()
 
-        # object-level permission: staff or owner
-        perm = IsStaffOrOwner()
-        if not perm.has_object_permission(request, self, loan):
-            return Response({"detail": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
+        # Теперь это будет 403, а не 404
+        if (not request.user.is_staff) and loan.user_id != request.user.id:
+            return Response(status=status.HTTP_403_FORBIDDEN)
 
-        serializer = ReturnLoanSerializer(data=request.data or {})
+        serializer = ReturnLoanSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer.save(loan=loan)
+
         return Response(LoanSerializer(loan).data, status=status.HTTP_200_OK)
