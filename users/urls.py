@@ -1,7 +1,8 @@
+"""URL routes for authentication and user endpoints."""
 from django.urls import path
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from .views import RegisterView, MeView, UsersListView
+from .views import MeView, RegisterView, UsersListView
 
 urlpatterns = [
     path("register/", RegisterView.as_view(), name="register"),
